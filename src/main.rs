@@ -1,3 +1,5 @@
+mod keys;
+mod ssh;
 mod store;
 
 use std::collections::BTreeSet;
@@ -41,6 +43,8 @@ enum Command {
         clear_port: bool,
         #[arg(long, conflicts_with = "tags")]
         clear_tags: bool,
+        #[arg(long, conflicts_with = "key")]
+        clear_key: bool,
     },
     /// List profiles, optionally filtered by name, hostname, or tag.
     List {
@@ -52,6 +56,21 @@ enum Command {
     Show { name: String },
     /// Remove a saved profile.
     Remove { name: String },
+    /// Open an interactive SSH connection using a saved profile.
+    Connect { name: String },
+    /// Manage private SSH keys imported into rust-sh.
+    #[command(subcommand)]
+    Key(KeyCommand),
+}
+
+#[derive(Subcommand)]
+enum KeyCommand {
+    /// Import a PEM or OpenSSH private key under a lowercase alias.
+    Import { alias: String, file: PathBuf },
+    /// List imported key aliases.
+    List,
+    /// Delete the managed copy of an unreferenced key.
+    Remove { alias: String },
 }
 
 #[derive(Args)]
@@ -65,6 +84,9 @@ struct ProfileOptions {
     /// Assign tags. Repeat to set multiple tags.
     #[arg(long = "tag")]
     tags: Vec<String>,
+    /// Use a previously imported key by alias.
+    #[arg(short, long)]
+    key: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -95,9 +117,13 @@ fn run(cli: Cli) -> Result<()> {
                 host,
                 user: options.user,
                 port: options.port,
+                key: options.key,
                 tags: BTreeSet::from_iter(options.tags),
             };
             profile.validate()?;
+            if let Some(key) = &profile.key {
+                store.keys()?.resolve(key)?;
+            }
             db.profiles.insert(name.clone(), profile);
             store.write(&db)?;
             println!("Saved {name}");
@@ -109,6 +135,7 @@ fn run(cli: Cli) -> Result<()> {
             clear_user,
             clear_port,
             clear_tags,
+            clear_key,
         } => {
             let profile = db
                 .profiles
@@ -125,6 +152,12 @@ fn run(cli: Cli) -> Result<()> {
             }
             if !options.tags.is_empty() || clear_tags {
                 profile.tags = BTreeSet::from_iter(options.tags);
+            }
+            if let Some(key) = &options.key {
+                store.keys()?.resolve(key)?;
+            }
+            if options.key.is_some() || clear_key {
+                profile.key = options.key;
             }
             profile.validate()?;
             store.write(&db)?;
@@ -176,6 +209,48 @@ fn run(cli: Cli) -> Result<()> {
                 .with_context(|| format!("no profile named {name:?}"))?;
             store.write(&db)?;
             println!("Removed {name}");
+        }
+        Command::Connect { name } => {
+            let profile = db
+                .profiles
+                .get(&name)
+                .with_context(|| format!("no profile named {name:?}"))?;
+            let identity = profile
+                .key
+                .as_ref()
+                .map(|key| store.keys()?.resolve(key))
+                .transpose()?;
+            drop(store);
+            ssh::connect(profile, identity.as_deref())?;
+        }
+        Command::Key(command) => {
+            let keys = store.keys()?;
+            match command {
+                KeyCommand::Import { alias, file } => {
+                    keys.import(&alias, &file)?;
+                    println!("Imported {alias}");
+                }
+                KeyCommand::List => {
+                    for alias in keys.list()? {
+                        println!("{alias}");
+                    }
+                }
+                KeyCommand::Remove { alias } => {
+                    let in_use: Vec<_> = db
+                        .profiles
+                        .iter()
+                        .filter(|(_, profile)| profile.key.as_deref() == Some(alias.as_str()))
+                        .map(|(name, _)| name.as_str())
+                        .collect();
+                    ensure!(
+                        in_use.is_empty(),
+                        "key {alias:?} is used by profiles: {}",
+                        in_use.join(", ")
+                    );
+                    keys.remove(&alias)?;
+                    println!("Removed {alias}");
+                }
+            }
         }
     }
     Ok(())

@@ -15,6 +15,7 @@ pub struct Profile {
     pub host: String,
     pub user: Option<String>,
     pub port: Option<u16>,
+    pub key: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub tags: BTreeSet<String>,
 }
@@ -44,11 +45,14 @@ impl Profile {
                 user.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
                     && user
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_.-@\\$".contains(&b)),
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-@".contains(&b)),
                 "invalid SSH user {user:?}"
             );
         }
         ensure!(self.port != Some(0), "port must be between 1 and 65535");
+        if let Some(key) = &self.key {
+            crate::keys::validate_alias(key)?;
+        }
         for tag in &self.tags {
             validate_name(tag).with_context(|| format!("invalid tag {tag:?}"))?;
         }
@@ -108,6 +112,10 @@ impl Store {
             .with_context(|| format!("open {}", path.display()))?;
         lock.lock().context("lock the rust-sh data directory")?;
         Ok(Self { root, _lock: lock })
+    }
+
+    pub fn keys(&self) -> Result<crate::keys::Keys> {
+        crate::keys::Keys::open(self.root.join("keys"))
     }
 
     pub fn read(&self) -> Result<Database> {
