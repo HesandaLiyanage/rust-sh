@@ -10,7 +10,25 @@ Requires Rust 1.89 or newer to build, and `ssh` on your `PATH` to connect. This 
 cargo install --path . --locked
 ```
 
-## Save and connect
+## Terminal workspace
+
+Run `rust-sh` in an interactive terminal, or use `rust-sh tui`. From a local release build, run `./target/release/rust-sh`. The workspace uses the [termcn Aura palette](https://www.termcn.dev/r/ink%2Ftheme-aura.json).
+
+| Key | Action |
+| --- | --- |
+| ↑ / ↓ | Select a profile or key |
+| / | Filter the list. Press Enter to keep the filter or Esc twice to clear it. |
+| Tab | Switch between Profiles and Keys |
+| n | Add a profile or import a key, depending on the tab |
+| e | Edit the selected profile |
+| Enter | Connect to the selected profile and return to the workspace when SSH ends |
+| d | Remove the selected item after confirmation |
+| r | Reload the list from disk |
+| q | Quit |
+
+In a form, use Tab and Shift+Tab to move between fields. Enter saves the form and Esc cancels it. To use an imported key, enter its alias in the profile's **Key alias** field.
+
+## Use individual commands
 
 ```sh
 rust-sh key import prod ~/.ssh/prod.pem

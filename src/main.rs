@@ -1,15 +1,17 @@
 mod keys;
 mod ssh;
 mod store;
+mod tui;
 
 use std::collections::BTreeSet;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, ensure};
-use clap::{Args, Parser, Subcommand};
+use anyhow::{Context, Result};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 
-use crate::store::{Profile, Store, validate_name};
+use crate::store::{Profile, Store};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -18,11 +20,13 @@ struct Cli {
     #[arg(long, global = true, env = "RUST_SH_DATA_DIR")]
     data_dir: Option<PathBuf>,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Open the interactive terminal workspace.
+    Tui,
     /// Save a new SSH profile.
     Add {
         name: String,
@@ -100,19 +104,25 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    let command = match cli.command {
+        Some(Command::Tui) => return tui::run(cli.data_dir),
+        Some(command) => command,
+        None if tui::is_terminal() => return tui::run(cli.data_dir),
+        None => {
+            Cli::command().print_help()?;
+            println!();
+            return Ok(());
+        }
+    };
     let store = Store::open(cli.data_dir)?;
     let mut db = store.read()?;
-    match cli.command {
+    match command {
+        Command::Tui => unreachable!(),
         Command::Add {
             name,
             host,
             options,
         } => {
-            validate_name(&name)?;
-            ensure!(
-                !db.profiles.contains_key(&name),
-                "profile {name:?} already exists"
-            );
             let profile = Profile {
                 host,
                 user: options.user,
@@ -120,12 +130,7 @@ fn run(cli: Cli) -> Result<()> {
                 key: options.key,
                 tags: BTreeSet::from_iter(options.tags),
             };
-            profile.validate()?;
-            if let Some(key) = &profile.key {
-                store.keys()?.resolve(key)?;
-            }
-            db.profiles.insert(name.clone(), profile);
-            store.write(&db)?;
+            store.save_profile(&mut db, &name, profile, false)?;
             println!("Saved {name}");
         }
         Command::Edit {
@@ -137,9 +142,10 @@ fn run(cli: Cli) -> Result<()> {
             clear_tags,
             clear_key,
         } => {
-            let profile = db
+            let mut profile = db
                 .profiles
-                .get_mut(&name)
+                .get(&name)
+                .cloned()
                 .with_context(|| format!("no profile named {name:?}"))?;
             if let Some(host) = host {
                 profile.host = host;
@@ -159,8 +165,7 @@ fn run(cli: Cli) -> Result<()> {
             if options.key.is_some() || clear_key {
                 profile.key = options.key;
             }
-            profile.validate()?;
-            store.write(&db)?;
+            store.save_profile(&mut db, &name, profile, true)?;
             println!("Updated {name}");
         }
         Command::List { query, tag } => {
@@ -169,14 +174,11 @@ fn run(cli: Cli) -> Result<()> {
                 if tag.as_ref().is_some_and(|tag| !profile.tags.contains(tag)) {
                     continue;
                 }
-                if let Some(query) = &query {
-                    let matches = |value: &str| value.to_ascii_lowercase().contains(query);
-                    if !matches(&name)
-                        && !matches(&profile.host)
-                        && !profile.tags.iter().any(|tag| matches(tag))
-                    {
-                        continue;
-                    }
+                if query
+                    .as_deref()
+                    .is_some_and(|query| !profile.matches(&name, query))
+                {
+                    continue;
                 }
                 let user = profile
                     .user
@@ -204,10 +206,7 @@ fn run(cli: Cli) -> Result<()> {
             );
         }
         Command::Remove { name } => {
-            db.profiles
-                .remove(&name)
-                .with_context(|| format!("no profile named {name:?}"))?;
-            store.write(&db)?;
+            store.remove_profile(&mut db, &name)?;
             println!("Removed {name}");
         }
         Command::Connect { name } => {
@@ -215,13 +214,10 @@ fn run(cli: Cli) -> Result<()> {
                 .profiles
                 .get(&name)
                 .with_context(|| format!("no profile named {name:?}"))?;
-            let identity = profile
-                .key
-                .as_ref()
-                .map(|key| store.keys()?.resolve(key))
-                .transpose()?;
+            let identity = store.identity(profile)?;
             drop(store);
-            ssh::connect(profile, identity.as_deref())?;
+            return Err(ssh::command(profile, identity.as_deref())?.exec())
+                .context("start OpenSSH (ssh)");
         }
         Command::Key(command) => {
             let keys = store.keys()?;
@@ -236,18 +232,7 @@ fn run(cli: Cli) -> Result<()> {
                     }
                 }
                 KeyCommand::Remove { alias } => {
-                    let in_use: Vec<_> = db
-                        .profiles
-                        .iter()
-                        .filter(|(_, profile)| profile.key.as_deref() == Some(alias.as_str()))
-                        .map(|(name, _)| name.as_str())
-                        .collect();
-                    ensure!(
-                        in_use.is_empty(),
-                        "key {alias:?} is used by profiles: {}",
-                        in_use.join(", ")
-                    );
-                    keys.remove(&alias)?;
+                    store.remove_key(&db, &alias)?;
                     println!("Removed {alias}");
                 }
             }

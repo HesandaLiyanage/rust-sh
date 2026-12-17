@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     pub host: String,
@@ -21,6 +21,11 @@ pub struct Profile {
 }
 
 impl Profile {
+    pub fn matches(&self, name: &str, query: &str) -> bool {
+        let contains = |value: &str| value.to_ascii_lowercase().contains(query);
+        contains(name) || contains(&self.host) || self.tags.iter().any(|tag| contains(tag))
+    }
+
     pub fn validate(&self) -> Result<()> {
         let plain_host = self
             .host
@@ -118,6 +123,55 @@ impl Store {
         crate::keys::Keys::open(self.root.join("keys"))
     }
 
+    pub fn save_profile(
+        &self,
+        db: &mut Database,
+        name: &str,
+        profile: Profile,
+        edit: bool,
+    ) -> Result<()> {
+        validate_name(name)?;
+        let previous = db.profiles.get(name);
+        if edit {
+            ensure!(previous.is_some(), "no profile named {name:?}");
+        } else {
+            ensure!(previous.is_none(), "profile {name:?} already exists");
+        }
+        profile.validate()?;
+        if let Some(key) = &profile.key
+            && previous.and_then(|old| old.key.as_ref()) != Some(key)
+        {
+            self.keys()?.resolve(key)?;
+        }
+        db.profiles.insert(name.to_owned(), profile);
+        self.write(db)
+    }
+
+    pub fn remove_profile(&self, db: &mut Database, name: &str) -> Result<()> {
+        db.profiles
+            .remove(name)
+            .with_context(|| format!("no profile named {name:?}"))?;
+        self.write(db)
+    }
+
+    pub fn remove_key(&self, db: &Database, alias: &str) -> Result<()> {
+        let in_use: Vec<_> = db.key_users(alias).collect();
+        ensure!(
+            in_use.is_empty(),
+            "key {alias:?} is used by profiles: {}",
+            in_use.join(", ")
+        );
+        self.keys()?.remove(alias)
+    }
+
+    pub fn identity(&self, profile: &Profile) -> Result<Option<PathBuf>> {
+        profile
+            .key
+            .as_ref()
+            .map(|key| self.keys()?.resolve(key))
+            .transpose()
+    }
+
     pub fn read(&self) -> Result<Database> {
         let path = self.root.join("profiles.toml");
         if !is_private_file(&path)? {
@@ -148,6 +202,14 @@ impl Store {
         temp.persist(&path)
             .with_context(|| format!("save {}", path.display()))?;
         Ok(())
+    }
+}
+
+impl Database {
+    pub fn key_users<'a>(&'a self, alias: &'a str) -> impl Iterator<Item = &'a str> {
+        self.profiles.iter().filter_map(move |(name, profile)| {
+            (profile.key.as_deref() == Some(alias)).then_some(name.as_str())
+        })
     }
 }
 
